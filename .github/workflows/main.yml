@@ -4,96 +4,54 @@ on:
   workflow_dispatch:
   push:
     paths:
-      - "Joiride-Project.zip"
-      - ".github/workflows/build.yml"
-
-permissions:
-  contents: read
+      - '**.zip'
+      - '.github/workflows/build.yml'
 
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    env:
-      ANDROID_HOME: /usr/local/lib/android/sdk
-      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
-
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      - name: Extract Android project ZIP
-        shell: bash
+      - name: Extract project zip
         run: |
-          set -euo pipefail
-          test -f Joiride-Project.zip || { echo "Upload Joiride-Project.zip to the repository root first."; exit 1; }
-          mkdir -p project
-          python3 - <<'PYTHON'
-          import zipfile
-          from pathlib import Path
-          archive = Path("Joiride-Project.zip")
-          with zipfile.ZipFile(archive) as z:
-              for item in z.infolist():
-                  path = Path(item.filename)
-                  if path.is_absolute() or ".." in path.parts:
-                      raise SystemExit(f"Unsafe ZIP entry: {item.filename}")
-              z.extractall("project")
-          if not (Path("project/app/build.gradle.kts").is_file() and Path("project/gradlew").is_file()):
-              raise SystemExit("Could not find app/build.gradle.kts and gradlew in the extracted project.")
-          PYTHON
-          chmod +x project/gradlew
+          ZIP=$(ls -t *.zip 2>/dev/null | head -n 1)
+          if [ -z "$ZIP" ]; then echo "::error::No .zip file in the repo root"; exit 1; fi
+          mkdir extracted
+          unzip -q "$ZIP" -d extracted
+          SETTINGS=$(find extracted -name settings.gradle.kts -not -path '*/__MACOSX/*' | head -n 1)
+          if [ -z "$SETTINGS" ]; then echo "::error::settings.gradle.kts not found in $ZIP"; exit 1; fi
+          echo "PROJECT_DIR=$(dirname "$SETTINGS")" >> "$GITHUB_ENV"
 
-      - name: Set up Java 21
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "21"
+          java-version: '21'
 
-      # The hosted Ubuntu runner already contains Android command-line tools.
-      # Avoid setup-android here: its sdkmanager initialization is the step
-      # that failed in the previous run.
-      - name: Locate Android SDK manager
-        shell: bash
+      - name: Install Android SDK 37
         run: |
-          set -euo pipefail
-          test -d "$ANDROID_HOME" || { echo "Android SDK not found at $ANDROID_HOME"; exit 1; }
-          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
-          test -n "$SDKMANAGER" || { echo "sdkmanager was not found under $ANDROID_HOME/cmdline-tools"; exit 1; }
-          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
-          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
-          echo "Using $SDKMANAGER"
-
-      - name: Accept Android SDK licences
-        shell: bash
-        run: |
-          set -euo pipefail
-          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
-
-      - name: Install Android SDK packages
-        shell: bash
-        run: |
-          set -euo pipefail
-          for attempt in 1 2 3; do
-            if "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
-              "platform-tools" \
-              "platforms;android-37" \
-              "build-tools;37.0.0"; then
-              exit 0
-            fi
-            echo "Android SDK package installation attempt $attempt failed."
-            if [ "$attempt" -eq 3 ]; then exit 1; fi
-            sleep 15
-          done
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null
+          "$SDKMANAGER" "platforms;android-37.0" "build-tools;36.0.0"
 
       - name: Build debug APK
-        working-directory: project
-        shell: bash
-        run: ./gradlew --no-daemon --stacktrace assembleDebug
+        run: |
+          cd "$PROJECT_DIR"
+          set -o pipefail
+          bash ./gradlew assembleDebug --no-daemon --stacktrace 2>&1 | tee "$GITHUB_WORKSPACE/build-log.txt"
 
-      - name: Upload APK artifact
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Joiride-APK
-          path: project/app/build/outputs/apk/debug/*.apk
+          name: joiride-debug-apk
+          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/*.apk
           if-no-files-found: error
-          retention-days: 14
+
+      - name: Upload log if failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build-log.txt
+          if-no-files-found: ignore
