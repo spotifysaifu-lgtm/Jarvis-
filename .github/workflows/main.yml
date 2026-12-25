@@ -13,6 +13,11 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -44,17 +49,45 @@ jobs:
           distribution: temurin
           java-version: "21"
 
-      - name: Set up Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android SDK packages and accept licenses
+      # The hosted Ubuntu runner already contains Android command-line tools.
+      # Avoid setup-android here: its sdkmanager initialization is the step
+      # that failed in the previous run.
+      - name: Locate Android SDK manager
         shell: bash
         run: |
-          yes | sdkmanager --licenses >/dev/null || true
-          sdkmanager --install "platform-tools" "platforms;android-37" "build-tools;37.0.0"
+          set -euo pipefail
+          test -d "$ANDROID_HOME" || { echo "Android SDK not found at $ANDROID_HOME"; exit 1; }
+          SDKMANAGER="$(find "$ANDROID_HOME/cmdline-tools" -type f -name sdkmanager 2>/dev/null | sort -V | tail -n 1)"
+          test -n "$SDKMANAGER" || { echo "sdkmanager was not found under $ANDROID_HOME/cmdline-tools"; exit 1; }
+          echo "SDKMANAGER=$SDKMANAGER" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMANAGER")" >> "$GITHUB_PATH"
+          echo "Using $SDKMANAGER"
+
+      - name: Accept Android SDK licences
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --licenses || true
+
+      - name: Install Android SDK packages
+        shell: bash
+        run: |
+          set -euo pipefail
+          for attempt in 1 2 3; do
+            if "$SDKMANAGER" --sdk_root="$ANDROID_HOME" --install \
+              "platform-tools" \
+              "platforms;android-37" \
+              "build-tools;37.0.0"; then
+              exit 0
+            fi
+            echo "Android SDK package installation attempt $attempt failed."
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 15
+          done
 
       - name: Build debug APK
         working-directory: project
+        shell: bash
         run: ./gradlew --no-daemon --stacktrace assembleDebug
 
       - name: Upload APK artifact
